@@ -22,6 +22,7 @@ from .constants import (
     MAX_BATCH_LIMIT,
     OPTIMIZER_STYLE_OPTIONS,
 )
+from .core.reference_library import DEFAULT_MAX_REFERENCE_TERMS
 from .utils import save_image_bytes, split_data_url
 
 PLUGIN_NAME = "astrbot_plugin_omnidraw"
@@ -102,6 +103,7 @@ class PluginConfig:
     verbose_report: bool
     show_generation_time: bool
     show_request_model: bool
+    max_reference_terms: int = DEFAULT_MAX_REFERENCE_TERMS
 
     @classmethod
     def from_dict(
@@ -250,6 +252,13 @@ class PluginConfig:
         reply_conf["draw_error_message"] = draw_error_message
         reply_conf["selfie_error_message"] = selfie_error_message
 
+        max_reference_terms = _to_int(
+            config_dict.get("max_reference_terms", DEFAULT_MAX_REFERENCE_TERMS),
+            DEFAULT_MAX_REFERENCE_TERMS,
+            minimum=0,
+        )
+        config_dict["max_reference_terms"] = max_reference_terms
+
         return cls(
             providers=providers,
             video_providers=video_providers,
@@ -288,6 +297,7 @@ class PluginConfig:
             verbose_report=_to_bool(config_dict.get("verbose_report", False)),
             show_generation_time=_to_bool(config_dict.get("show_generation_time", False)),
             show_request_model=_to_bool(config_dict.get("show_request_model", False)),
+            max_reference_terms=max_reference_terms,
         )
 
     def get_provider(self, provider_id: str) -> Optional[ProviderConfig]:

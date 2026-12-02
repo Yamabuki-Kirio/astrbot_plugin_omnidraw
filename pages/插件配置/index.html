@@ -463,6 +463,15 @@
 
             <section id="tab-reference-terms" class="tab-pane" data-title="参考图词条">
                 <article class="card wide-card">
+                    <div class="card-header">
+                        <div><h3>词条数量上限</h3><p>每个群聊或私聊会话最多保存的参考图词条数量，默认 50，设为 0 表示不限制。</p></div>
+                    </div>
+                    <div class="form-group">
+                        <label for="max_reference_terms">单会话参考图词条上限</label>
+                        <input type="number" id="max_reference_terms" class="input-modern" min="0" step="1" value="50" />
+                    </div>
+                </article>
+                <article class="card wide-card">
                     <div class="card-header space-between">
                         <div><h3>参考图词条</h3><p>查看聊天中保存的词条。删除后，该词条不再自动附带参考图。</p></div>
                         <button id="reference-terms-refresh" class="reference-button" type="button">刷新</button>

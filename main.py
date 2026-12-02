@@ -1994,15 +1994,21 @@ class OmniDrawPlugin(Star):
             self_id = ""
         mentions = {}
         active = not command
+        seen_content = False
         for component in getattr(getattr(event, "message_obj", None), "message", None) or []:
             if isinstance(component, Plain) or type(component).__name__ == "Plain":
+                text = str(getattr(component, "text", ""))
                 active = active or self._message_component_has_command(component, command, allow_compact=allow_compact)
+                if text.strip():
+                    seen_content = True
                 if parts is not None:
-                    parts.append(str(getattr(component, "text", "")))
+                    parts.append(text)
             elif active and (isinstance(component, At) or type(component).__name__ == "At"):
                 uid = self._extract_at_user_id(component)
                 url = self._build_qq_avatar_url(uid)
-                if url and uid != self_id:
+                is_leading_wake_at = (not command) and (not seen_content) and bool(self_id) and uid == self_id
+                if url and not is_leading_wake_at:
+                    seen_content = True
                     name = str(getattr(component, "name", "") or getattr(component, "display_text", "") or "").strip().lstrip("@")
                     if url not in mentions or name:
                         mentions[url] = (uid, " ".join(name.split())[:80])
@@ -4126,7 +4132,8 @@ class OmniDrawPlugin(Star):
                 leased = self._lease_cache_paths(paths)
                 try:
                     images = await asyncio.to_thread(self._snapshot_reference_images, paths)
-                    await asyncio.to_thread(library.save, scope, name, images)
+                    max_terms = getattr(getattr(self, "plugin_config", None), "max_reference_terms", 50)
+                    await asyncio.to_thread(library.save, scope, name, images, max_terms=max_terms)
                 finally:
                     self._release_cache_paths(leased)
                 message = f"已保存参考词条「{name}」：{len(images)} 张。同名保存会整组替换。试试 /画 {name}。"

@@ -263,3 +263,82 @@ class ReferenceTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(restarted.load("group:user1", "双人")), 2)
             self.assertTrue(restarted.delete("group:user1", "双人"))
             self.assertEqual(restarted.names("group:user1"), [])
+
+    async def test_reference_term_limit_is_configurable_and_zero_means_unlimited(self):
+        models = importlib.import_module(f"{fixtures.PACKAGE_NAME}.models")
+        with tempfile.TemporaryDirectory() as root:
+            library = main.ReferenceLibrary(root)
+            library.save("group:limit", "Alpha", [("image/png", b"a")], max_terms=2)
+            library.save("group:limit", "Beta", [("image/png", b"b")], max_terms=2)
+            library.save("group:limit", "alpha", [("image/png", b"a2")], max_terms=2)
+            with self.assertRaisesRegex(ValueError, "最多保存 2 个参考词条"):
+                library.save("group:limit", "Gamma", [("image/png", b"c")], max_terms=2)
+
+            for index in range(55):
+                library.save("group:unlimited", f"term_{index}", [("image/png", b"x")], max_terms=0)
+            self.assertEqual(len(library.names("group:unlimited")), 55)
+
+            default_raw = {}
+            default_cfg = models.PluginConfig.from_dict(default_raw, root, cleanup_persona_refs=False)
+            self.assertEqual(default_cfg.max_reference_terms, 50)
+            self.assertEqual(default_raw["max_reference_terms"], 50)
+
+            zero_raw = {"max_reference_terms": 0}
+            zero_cfg = models.PluginConfig.from_dict(zero_raw, root, cleanup_persona_refs=False)
+            self.assertEqual(zero_cfg.max_reference_terms, 0)
+
+            custom_raw = {"max_reference_terms": 120}
+            custom_cfg = models.PluginConfig.from_dict(custom_raw, root, cleanup_persona_refs=False)
+            self.assertEqual(custom_cfg.max_reference_terms, 120)
+
+            neg_raw = {"max_reference_terms": -3}
+            neg_cfg = models.PluginConfig.from_dict(neg_raw, root, cleanup_persona_refs=False)
+            self.assertEqual(neg_cfg.max_reference_terms, 0)
+
+    async def test_bot_mention_after_command_binds_bot_avatar_while_leading_wake_is_ignored(self):
+        plugin = main.OmniDrawPlugin.__new__(main.OmniDrawPlugin)
+        plugin._command_prefixes = lambda: ["/"]
+
+        bot_at = main.At("1789261750")
+        other_at = main.At("3353480491")
+        direct_event = types.SimpleNamespace(
+            get_self_id=lambda: "1789261750",
+            message_obj=types.SimpleNamespace(
+                message=[
+                    main.Plain("/画 "),
+                    bot_at,
+                    main.Plain(" 抱着晓夜鸣和 "),
+                    other_at,
+                    main.Plain(" 喝下午茶"),
+                ],
+                quote=None,
+            ),
+        )
+        direct_cmd = plugin._mention_command_text(direct_event, "画")
+        self.assertRegex(direct_cmd, r"【人物1】\s*抱着晓夜鸣和\s*【人物2】\s*喝下午茶")
+        direct_refs = await plugin._get_event_reference_images(direct_event, include_at_avatars=True, at_after_command="画")
+        self.assertEqual(
+            direct_refs,
+            [plugin._build_qq_avatar_url("1789261750"), plugin._build_qq_avatar_url("3353480491")],
+        )
+
+        wake_and_self_event = types.SimpleNamespace(
+            get_self_id=lambda: "1789261750",
+            message_obj=types.SimpleNamespace(
+                message=[
+                    main.At("1789261750"),
+                    main.Plain("/画 "),
+                    main.At("1789261750"),
+                    main.Plain(" 和 "),
+                    main.At("3353480491"),
+                ],
+                quote=None,
+            ),
+        )
+        wake_cmd = plugin._mention_command_text(wake_and_self_event, "画")
+        self.assertRegex(wake_cmd, r"【人物1】\s*和\s*【人物2】")
+        wake_refs = await plugin._get_event_reference_images(wake_and_self_event, include_at_avatars=True, at_after_command="画")
+        self.assertEqual(
+            wake_refs,
+            [plugin._build_qq_avatar_url("1789261750"), plugin._build_qq_avatar_url("3353480491")],
+        )

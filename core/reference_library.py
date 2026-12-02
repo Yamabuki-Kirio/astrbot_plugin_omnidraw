@@ -6,6 +6,8 @@ import sqlite3
 from contextlib import closing
 from pathlib import Path
 
+DEFAULT_MAX_REFERENCE_TERMS = 50
+
 
 def match_reference_names(prompt, names):
     ordered_names = sorted(names, key=lambda name: (-len(name), name.casefold(), name))
@@ -42,7 +44,7 @@ class ReferenceLibrary:
             PRIMARY KEY (scope, name, position))""")
         return connection
 
-    def save(self, scope, name, images):
+    def save(self, scope, name, images, max_terms=DEFAULT_MAX_REFERENCE_TERMS):
         images = list(dict.fromkeys(images))
         if not images or sum(len(payload) for _, payload in images) > 20 * 1024 * 1024:
             raise ValueError("词条必须有图片，且总大小不能超过 20 MiB")
@@ -50,8 +52,8 @@ class ReferenceLibrary:
             connection.execute("BEGIN IMMEDIATE")
             names = self._names(connection, scope)
             aliases = [stored for stored in names if stored.casefold() == name.casefold()]
-            if not aliases and len({stored.casefold() for stored in names}) >= 10:
-                raise ValueError("当前会话最多保存 10 个个人参考词条")
+            if max_terms is not None and max_terms > 0 and not aliases and len({stored.casefold() for stored in names}) >= max_terms:
+                raise ValueError(f"当前会话最多保存 {max_terms} 个参考词条")
             for alias in aliases:
                 connection.execute("DELETE FROM refs WHERE scope=? AND name=?", (scope, alias))
             connection.executemany("INSERT INTO refs VALUES (?, ?, ?, ?, ?)", (

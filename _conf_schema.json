@@ -432,6 +432,12 @@
     "hint": "格式：预设名:底层提示词。例如 写真:daily smartphone portrait。",
     "default": []
   },
+  "max_reference_terms": {
+    "description": "单会话参考图词条上限",
+    "type": "int",
+    "hint": "每个群聊或私聊会话最多保存的参考图词条数量，默认 50，设为 0 表示不限制。",
+    "default": 50
+  },
   "verbose_report": {
     "description": "输出详细调试日志",
     "type": "bool",

@@ -54,6 +54,7 @@ const mockConfig = {
     video_providers: [
         { id: "video_node_1", api_type: "async_task", base_url: "https://api.example.com/v1", model: "veo", available_models: ["veo"], timeout: 300, default_size: "", api_keys: "" }
     ],
+    max_reference_terms: 50,
     verbose_report: false,
     show_generation_time: false,
     show_request_model: false
@@ -110,6 +111,7 @@ let state = {
     presets: [],
     providers: [],
     video_providers: [],
+    max_reference_terms: 50,
     verbose_report: false,
     show_generation_time: false,
     show_request_model: false
@@ -1136,6 +1138,7 @@ function bindBasicFields() {
     byId("opt_timeout").value = state.optimizer_config.optimizer_timeout || 15;
     byId("opt_batch").value = state.optimizer_config.max_batch_count || 0;
     byId("opt_custom").value = state.optimizer_config.optimizer_custom_prompt || "";
+    byId("max_reference_terms").value = state.max_reference_terms ?? 50;
     byId("verbose_report").checked = Boolean(state.verbose_report);
     byId("show_generation_time").checked = Boolean(state.show_generation_time);
     byId("show_request_model").checked = Boolean(state.show_request_model);
@@ -1187,6 +1190,7 @@ function readBasicFields() {
     state.optimizer_config.optimizer_timeout = Math.min(3600, Math.max(1, parseFloat(byId("opt_timeout").value) || 15));
     state.optimizer_config.max_batch_count = Math.min(10, Math.max(0, parseInt(byId("opt_batch").value, 10) || 0));
     state.optimizer_config.optimizer_custom_prompt = byId("opt_custom").value;
+    state.max_reference_terms = readNonnegativeIntInput("max_reference_terms", 50);
     state.verbose_report = byId("verbose_report").checked;
     state.show_generation_time = byId("show_generation_time").checked;
     state.show_request_model = byId("show_request_model").checked;
@@ -1206,6 +1210,7 @@ function buildPayload(readForm = true) {
         presets: state.presets.filter((p) => p.name.trim()).map((p) => `${p.name.trim()}:${p.prompt || ""}`),
         providers: state.providers,
         video_providers: state.video_providers,
+        max_reference_terms: state.max_reference_terms,
         verbose_report: state.verbose_report,
         show_generation_time: state.show_generation_time,
         show_request_model: state.show_request_model
@@ -1905,6 +1910,8 @@ async function init() {
             };
         });
 
+        const parsedMaxRefTerms = parseInt(rawConfig.max_reference_terms ?? 50, 10);
+        state.max_reference_terms = Number.isFinite(parsedMaxRefTerms) && parsedMaxRefTerms >= 0 ? parsedMaxRefTerms : 50;
         state.verbose_report = normalizeBool(rawConfig.verbose_report);
         state.show_generation_time = normalizeBool(rawConfig.show_generation_time);
         state.show_request_model = normalizeBool(rawConfig.show_request_model);
