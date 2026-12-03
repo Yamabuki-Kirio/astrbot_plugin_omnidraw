@@ -4,6 +4,8 @@
 
 [下载 Release](https://github.com/Yamabuki-Kirio/astrbot_plugin_omnidraw/releases) · [更新日志](CHANGELOG.md) · [问题反馈](https://github.com/Yamabuki-Kirio/astrbot_plugin_omnidraw/issues)
 
+> **版本说明：** [v3.4.3 发布包](https://github.com/Yamabuki-Kirio/astrbot_plugin_omnidraw/releases/tag/v3.4.3) 每群每 Bot 最多保存 10 个参考图词条；下文所述的默认 50 个及可配置上限仅适用于 `main` 开发分支。
+
 ## 群参考图词条
 
 | 操作 | 命令 |
