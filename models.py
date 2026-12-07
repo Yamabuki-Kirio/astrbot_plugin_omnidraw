@@ -105,6 +105,7 @@ class PluginConfig:
     show_request_model: bool
     max_reference_terms: int = DEFAULT_MAX_REFERENCE_TERMS
     user_daily_limits: Dict[str, int] = field(default_factory=dict)
+    group_daily_limits: Dict[str, int] = field(default_factory=dict)
 
     @classmethod
     def from_dict(
@@ -205,6 +206,7 @@ class PluginConfig:
         enable_daily_limit = _to_bool(usage_conf.get("enable_daily_limit", False))
         daily_image_limit = _to_int(usage_conf.get("daily_image_limit", 20), 20, minimum=0)
         user_daily_limits = parse_user_daily_limits(usage_conf.get("user_daily_limits", ""))
+        group_daily_limits = parse_group_daily_limits(usage_conf.get("group_daily_limits", ""))
         enable_checkin = _to_bool(usage_conf.get("enable_checkin", False))
         checkin_bonus_min = _to_int(usage_conf.get("checkin_bonus_min", 1), 1, minimum=0)
         checkin_bonus_max = _to_int(usage_conf.get("checkin_bonus_max", 3), 3, minimum=0)
@@ -213,6 +215,7 @@ class PluginConfig:
         usage_conf["enable_daily_limit"] = enable_daily_limit
         usage_conf["daily_image_limit"] = daily_image_limit
         usage_conf["user_daily_limits"] = format_user_daily_limits(user_daily_limits)
+        usage_conf["group_daily_limits"] = format_group_daily_limits(group_daily_limits)
         usage_conf["enable_checkin"] = enable_checkin
         usage_conf["checkin_bonus_min"] = checkin_bonus_min
         usage_conf["checkin_bonus_max"] = checkin_bonus_max
@@ -302,6 +305,7 @@ class PluginConfig:
             show_request_model=_to_bool(config_dict.get("show_request_model", False)),
             max_reference_terms=max_reference_terms,
             user_daily_limits=user_daily_limits,
+            group_daily_limits=group_daily_limits,
         )
 
     def get_provider(self, provider_id: str) -> Optional[ProviderConfig]:
@@ -536,6 +540,10 @@ def format_user_daily_limits(limits: Dict[str, int]) -> str:
         if limit >= 0:
             lines.append(f"{user_id}:{limit}")
     return "\n".join(lines)
+
+
+parse_group_daily_limits = parse_user_daily_limits
+format_group_daily_limits = format_user_daily_limits
 
 
 def _merge_unique_values(*values: Any) -> List[str]:

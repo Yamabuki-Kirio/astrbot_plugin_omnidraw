@@ -72,7 +72,9 @@ from .models import (
     PLUGIN_VERSION,
     PluginConfig,
     _cleanup_unused_persona_refs,
+    format_group_daily_limits,
     format_user_daily_limits,
+    parse_group_daily_limits,
     parse_user_daily_limits,
 )
 from .utils import (
@@ -554,6 +556,7 @@ class OmniDrawPlugin(Star):
             stats = copy.deepcopy(self._normalize_usage_stats(self._usage_stats))
             self._usage_stats = copy.deepcopy(stats)
         user_daily_limits = dict(getattr(self.plugin_config, "user_daily_limits", None) or {})
+        group_daily_limits = dict(getattr(self.plugin_config, "group_daily_limits", None) or {})
         users = []
         for item in sorted(
             stats.get("users", {}).values(),
@@ -561,8 +564,11 @@ class OmniDrawPlugin(Star):
         ):
             record = dict(item)
             uid = str(record.get("user_id", "")).strip()
+            gid = str(record.get("group_id", "")).strip()
             if uid in user_daily_limits:
                 record["custom_limit"] = user_daily_limits[uid]
+            if gid in group_daily_limits:
+                record["group_limit"] = group_daily_limits[gid]
             users.append(record)
         limit = self._daily_image_limit()
         return {
@@ -570,10 +576,12 @@ class OmniDrawPlugin(Star):
             "total": stats.get("total", 0),
             "users": users,
             "quota": {
-                "enabled": limit > 0 or bool(user_daily_limits),
+                "enabled": limit > 0 or bool(user_daily_limits) or bool(group_daily_limits),
                 "daily_limit": limit,
                 "user_daily_limits": user_daily_limits,
                 "custom_limit_count": len(user_daily_limits),
+                "group_daily_limits": group_daily_limits,
+                "group_limit_count": len(group_daily_limits),
                 "checkin_enabled": bool(getattr(self.plugin_config, "enable_checkin", False)),
                 "checkin_bonus_min": self._to_nonnegative_int(getattr(self.plugin_config, "checkin_bonus_min", 1), 1),
                 "checkin_bonus_max": self._to_nonnegative_int(getattr(self.plugin_config, "checkin_bonus_max", 3), 3),
@@ -838,6 +846,8 @@ class OmniDrawPlugin(Star):
             if self._to_nonnegative_int(usage_config.get("daily_image_limit", 20), 20) != 20:
                 return True
             if parse_user_daily_limits(usage_config.get("user_daily_limits", "")):
+                return True
+            if parse_group_daily_limits(usage_config.get("group_daily_limits", "")):
                 return True
             if bool(usage_config.get("enable_checkin")):
                 return True
@@ -2560,6 +2570,7 @@ class OmniDrawPlugin(Star):
             unlimited_users = self._config_id_set(getattr(self.plugin_config, "allowed_users", []))
         unlimited_groups = self._config_id_set(getattr(self.plugin_config, "unlimited_groups", []))
         user_daily_limits = getattr(self.plugin_config, "user_daily_limits", None) or {}
+        group_daily_limits = getattr(self.plugin_config, "group_daily_limits", None) or {}
 
         status = {
             "user_id": user_id,
@@ -2591,6 +2602,14 @@ class OmniDrawPlugin(Star):
         if group_id and group_id in unlimited_groups:
             status.update({"unlimited": True, "level": "unlimited_group", "reason": "群组白名单"})
             return status
+        if group_id and group_id in group_daily_limits:
+            status.update({
+                "unlimited": False,
+                "level": "group_limit",
+                "reason": "群聊每日限额",
+                "group_daily_limit": self._to_nonnegative_int(group_daily_limits[group_id], 0),
+            })
+            return status
         return status
 
     def _permission_denied_message(self, event: AstrMessageEvent) -> str:
@@ -2607,35 +2626,57 @@ class OmniDrawPlugin(Star):
         configured_limit = self._to_nonnegative_int(getattr(self.plugin_config, "daily_image_limit", 20), 20)
         return max(1, configured_limit)
 
-    def _resolve_user_daily_limit(self, status: Dict[str, Any], user_id: str = "") -> Tuple[bool, int, bool]:
-        """解析当前用户当日生效的基础限额，返回 (limit_enabled, base_limit, is_custom_limit)。"""
+    def _resolve_user_daily_limit(
+        self,
+        status: Dict[str, Any],
+        user_id: str = "",
+        group_id: str = "",
+    ) -> Tuple[bool, int, str]:
+        """解析当前用户在当前上下文中生效的基础限额，返回 (limit_enabled, base_limit, limit_source)。"""
         if status.get("unlimited"):
-            return False, 0, False
+            return False, 0, ""
         if "custom_daily_limit" in status and status.get("custom_daily_limit") is not None:
-            return True, self._to_nonnegative_int(status.get("custom_daily_limit"), 0), True
+            return True, self._to_nonnegative_int(status.get("custom_daily_limit"), 0), "user"
         uid = str(user_id or status.get("user_id") or "").strip()
         user_daily_limits = getattr(self.plugin_config, "user_daily_limits", None) or {}
         if uid and uid in user_daily_limits:
-            return True, self._to_nonnegative_int(user_daily_limits[uid], 0), True
+            return True, self._to_nonnegative_int(user_daily_limits[uid], 0), "user"
+        if "group_daily_limit" in status and status.get("group_daily_limit") is not None:
+            return True, self._to_nonnegative_int(status.get("group_daily_limit"), 0), "group"
+        gid = str(group_id or status.get("group_id") or "").strip()
+        group_daily_limits = getattr(self.plugin_config, "group_daily_limits", None) or {}
+        if gid and gid in group_daily_limits:
+            return True, self._to_nonnegative_int(group_daily_limits[gid], 0), "group"
         global_limit = self._daily_image_limit()
         if global_limit > 0:
-            return True, global_limit, False
-        return False, 0, False
+            return True, global_limit, "global"
+        return False, 0, ""
 
     @staticmethod
-    def _format_quota_limit_text(base_limit: int, bonus: int, is_custom_limit: bool) -> str:
+    def _format_quota_limit_text(base_limit: int, bonus: int, limit_source: Any = "global") -> str:
+        if isinstance(limit_source, bool):
+            source = "user" if limit_source else "global"
+        else:
+            source = str(limit_source or "global")
         effective_limit = base_limit + bonus
-        if is_custom_limit and bonus:
-            return f"{effective_limit} 张（单独限额 {base_limit} + 签到 {bonus}）"
-        if is_custom_limit:
-            return f"{effective_limit} 张（单独限额）"
+        if source == "user":
+            return (
+                f"{effective_limit} 张（单独限额 {base_limit} + 签到 {bonus}）"
+                if bonus else f"{effective_limit} 张（单独限额）"
+            )
+        if source == "group":
+            return (
+                f"{effective_limit} 张（本群限额 {base_limit} + 签到 {bonus}）"
+                if bonus else f"{effective_limit} 张（本群限额）"
+            )
         if bonus:
             return f"{effective_limit} 张（基础 {base_limit} + 签到 {bonus}）"
         return f"{effective_limit} 张"
 
     def _build_quota_state(self, status: Dict[str, Any], fallback_user_id: str = "") -> Dict[str, Any]:
         user_id = str(status.get("user_id") or fallback_user_id or "").strip() or "unknown"
-        limit_enabled, base_limit, is_custom_limit = self._resolve_user_daily_limit(status, user_id)
+        group_id = str(status.get("group_id") or "").strip()
+        limit_enabled, base_limit, limit_source = self._resolve_user_daily_limit(status, user_id, group_id)
         with self._usage_lock:
             stats = self._normalize_usage_stats(self._usage_stats)
             self._usage_stats = stats
@@ -2647,7 +2688,9 @@ class OmniDrawPlugin(Star):
         return {
             **status,
             "limit_enabled": limit_enabled,
-            "is_custom_limit": is_custom_limit,
+            "limit_source": limit_source,
+            "is_custom_limit": limit_source == "user",
+            "is_group_limit": limit_source == "group",
             "base_limit": base_limit,
             "bonus": bonus,
             "effective_limit": effective_limit,
@@ -2668,7 +2711,8 @@ class OmniDrawPlugin(Star):
             if not status.get("allowed", True):
                 return self._permission_denied_message(event), 0
             user_id = status.get("user_id") or self._get_event_user_id(event)
-            limit_enabled, base_limit, is_custom_limit = self._resolve_user_daily_limit(status, user_id)
+            group_id = str(status.get("group_id") or "").strip()
+            limit_enabled, base_limit, limit_source = self._resolve_user_daily_limit(status, user_id, group_id)
             if not limit_enabled:
                 return "", 0
             stats = self._normalize_usage_stats(self._usage_stats)
@@ -2680,7 +2724,7 @@ class OmniDrawPlugin(Star):
             reserved = self._to_nonnegative_int(self._quota_reservations.get(user_id, 0))
             if used + reserved + requested_count > effective_limit:
                 remaining = max(0, effective_limit - used - reserved)
-                limit_text = self._format_quota_limit_text(base_limit, bonus, is_custom_limit)
+                limit_text = self._format_quota_limit_text(base_limit, bonus, limit_source)
                 return (
                     f"{MessageEmoji.WARNING} 今日生图额度不足：你已使用 {used}/{limit_text}，"
                     f"本次需要 {requested_count} 张，剩余 {remaining} 张。",
@@ -2739,13 +2783,13 @@ class OmniDrawPlugin(Star):
         used = quota.get("used", 0)
         base_limit = quota.get("base_limit", 0)
         bonus = quota.get("bonus", 0)
-        is_custom_limit = bool(quota.get("is_custom_limit", False))
+        limit_source = quota.get("limit_source") or ("user" if quota.get("is_custom_limit") else ("group" if quota.get("is_group_limit") else "global"))
         effective_limit = quota.get("effective_limit", base_limit)
         remaining = max(0, effective_limit - used - quota.get("reserved", 0))
         if requested_count <= remaining:
             return ""
 
-        limit_text = self._format_quota_limit_text(base_limit, bonus, is_custom_limit)
+        limit_text = self._format_quota_limit_text(base_limit, bonus, limit_source)
         return (
             f"{MessageEmoji.WARNING} 今日生图额度不足：你已使用 {used}/{limit_text}，"
             f"本次需要 {requested_count} 张，剩余 {remaining} 张。"
@@ -3098,31 +3142,90 @@ class OmniDrawPlugin(Star):
             self._save_page_config({"persona_config": {"active_persona_id": persona.id}})
             return self.plugin_config.persona_name, len(self.plugin_config.persona_ref_images)
 
-    def _set_user_daily_limit(self, user_id: str, limit: int) -> Optional[int]:
-        uid = str(user_id or "").strip()
-        if not uid:
-            raise ValueError("用户 ID 不能为空")
+    def _set_daily_limit_entry(
+        self,
+        config_field: str,
+        formatter,
+        target_id: str,
+        limit: int,
+        empty_error: str,
+    ) -> Optional[int]:
+        key = str(target_id or "").strip()
+        if not key:
+            raise ValueError(empty_error)
         normalized_limit = self._to_nonnegative_int(limit, 0)
         with self._config_lock:
             self._refresh_from_native_config_if_changed()
-            limits = dict(getattr(self.plugin_config, "user_daily_limits", None) or {})
-            previous = limits.get(uid)
-            limits[uid] = normalized_limit
-            self._save_page_config({"usage_config": {"user_daily_limits": format_user_daily_limits(limits)}})
+            limits = dict(getattr(self.plugin_config, config_field, None) or {})
+            previous = limits.get(key)
+            limits[key] = normalized_limit
+            self._save_page_config({"usage_config": {config_field: formatter(limits)}})
             return previous
 
-    def _delete_user_daily_limit(self, user_id: str) -> Optional[int]:
-        uid = str(user_id or "").strip()
-        if not uid:
+    def _delete_daily_limit_entry(self, config_field: str, formatter, target_id: str) -> Optional[int]:
+        key = str(target_id or "").strip()
+        if not key:
             return None
         with self._config_lock:
             self._refresh_from_native_config_if_changed()
-            limits = dict(getattr(self.plugin_config, "user_daily_limits", None) or {})
-            if uid not in limits:
+            limits = dict(getattr(self.plugin_config, config_field, None) or {})
+            if key not in limits:
                 return None
-            removed = limits.pop(uid)
-            self._save_page_config({"usage_config": {"user_daily_limits": format_user_daily_limits(limits)}})
+            removed = limits.pop(key)
+            self._save_page_config({"usage_config": {config_field: formatter(limits)}})
             return removed
+
+    def _set_user_daily_limit(self, user_id: str, limit: int) -> Optional[int]:
+        return self._set_daily_limit_entry(
+            "user_daily_limits", format_user_daily_limits, user_id, limit, "用户 ID 不能为空"
+        )
+
+    def _delete_user_daily_limit(self, user_id: str) -> Optional[int]:
+        return self._delete_daily_limit_entry("user_daily_limits", format_user_daily_limits, user_id)
+
+    def _set_group_daily_limit(self, group_id: str, limit: int) -> Optional[int]:
+        return self._set_daily_limit_entry(
+            "group_daily_limits", format_group_daily_limits, group_id, limit, "群号不能为空"
+        )
+
+    def _delete_group_daily_limit(self, group_id: str) -> Optional[int]:
+        return self._delete_daily_limit_entry("group_daily_limits", format_group_daily_limits, group_id)
+
+    def _parse_group_limit_command(
+        self,
+        event: AstrMessageEvent,
+        command: str,
+        fallback: str = "",
+    ) -> Tuple[str, Optional[int], str]:
+        delete_words = {"删除", "取消", "移除", "默认", "恢复", "清空", "del", "delete", "remove"}
+        action_pattern = r"\d+|删除|取消|移除|默认|恢复|清空|del|delete|remove"
+        payload = self._extract_command_message(event, command, fallback).strip()
+        if not payload:
+            return "", None, "invalid_syntax"
+
+        single_match = re.fullmatch(rf"({action_pattern})", payload, flags=re.IGNORECASE)
+        if single_match:
+            gid = self._get_event_group_id(event)
+            if not gid:
+                return "", None, "missing_group"
+            raw_val = single_match.group(1).strip()
+            if raw_val.lower() in delete_words:
+                return gid, None, "delete"
+            return gid, int(raw_val), "set"
+
+        pair_match = re.fullmatch(
+            rf"([^\s:：=]+)\s*(?:[:：=]|\s+)\s*({action_pattern})",
+            payload,
+            flags=re.IGNORECASE,
+        )
+        if not pair_match:
+            return "", None, "invalid_syntax"
+        gid, raw_val = pair_match.group(1).strip(), pair_match.group(2).strip()
+        if not gid or any(ch in gid for ch in (",", "，", ";", "；")):
+            return "", None, "invalid_syntax"
+        if raw_val.lower() in delete_words:
+            return gid, None, "delete"
+        return gid, int(raw_val), "set"
 
     @staticmethod
     def _is_admin_event(event: AstrMessageEvent) -> bool:
@@ -3985,6 +4088,8 @@ class OmniDrawPlugin(Star):
             f"{cmd('查看限额')}（管理员）\n"
             f"{cmd('设置限额')} [用户ID/@用户] [张数|删除]（管理员）\n"
             f"{cmd('删除限额')} [用户ID/@用户]（管理员）\n"
+            f"{cmd('设置群限额')} [群号] [张数|删除]（群内可省群号，管理员）\n"
+            f"{cmd('删除群限额')} [群号]（群内可省群号，管理员）\n"
             f"{cmd('清理缓存')}\n"
             f"{cmd('查看预设')} [预设名]\n"
             f"{cmd('添加预设')} [预设名] [提示词]\n"
@@ -4103,7 +4208,8 @@ class OmniDrawPlugin(Star):
             yield event.plain_result(f"{MessageEmoji.INFO} 你已命中{status.get('reason') or '白名单'}，今日生图不受次数限制，无需签到。")
             return
         user_id = status.get("user_id") or self._get_event_user_id(event)
-        limit_enabled, base_limit, is_custom_limit = self._resolve_user_daily_limit(status, user_id)
+        group_id = str(status.get("group_id") or self._get_event_group_id(event) or "").strip()
+        limit_enabled, base_limit, limit_source = self._resolve_user_daily_limit(status, user_id, group_id)
         if not limit_enabled:
             yield event.plain_result(f"{MessageEmoji.INFO} 当前未启用每日生图限制，无需签到。")
             return
@@ -4120,7 +4226,7 @@ class OmniDrawPlugin(Star):
             bonus = self._to_nonnegative_int(record.get("bonus", 0))
             checkin_at = self._to_nonnegative_int(record.get("checkin_at", 0))
             if checkin_at > 0:
-                limit_text = self._format_quota_limit_text(base_limit, bonus, is_custom_limit)
+                limit_text = self._format_quota_limit_text(base_limit, bonus, limit_source)
                 reply = (
                     f"{MessageEmoji.INFO} 今日已经签到过啦：额外额度 +{bonus} 张，"
                     f"当前已使用 {used}/{limit_text}。"
@@ -4136,8 +4242,8 @@ class OmniDrawPlugin(Star):
                 record["count"] = used
                 record["bonus"] = new_bonus
                 record["checkin_at"] = int(time.time())
-                record["access_level"] = str(status.get("level") or ("custom_limit" if is_custom_limit else "limited"))
-                group_id = status.get("group_id") or self._get_event_group_id(event)
+                default_level = "custom_limit" if limit_source == "user" else ("group_limit" if limit_source == "group" else "limited")
+                record["access_level"] = str(status.get("level") or default_level)
                 if group_id:
                     record["group_id"] = group_id
                 display_name = self._get_event_user_label(event).strip()
@@ -4145,7 +4251,7 @@ class OmniDrawPlugin(Star):
                     record["display_name"] = display_name
                 stats["total"] = sum(self._to_nonnegative_int(item.get("count", 0)) for item in users.values())
                 self._persist_usage_stats()
-                limit_text = self._format_quota_limit_text(base_limit, new_bonus, is_custom_limit)
+                limit_text = self._format_quota_limit_text(base_limit, new_bonus, limit_source)
                 reply = (
                     f"{MessageEmoji.SUCCESS} 签到成功，今日额外生图额度 +{gained} 张。"
                     f"当前额度 {used}/{limit_text}。"
@@ -4184,6 +4290,7 @@ class OmniDrawPlugin(Star):
             "usable_user": "可使用白名单",
             "unlimited_user": "用户白名单（不限次数）",
             "unlimited_group": "群组白名单（群内不限次数）",
+            "group_limit": "群聊每日限额",
             "custom_limit": "单独用户限额",
             "not_usable_user": "未在可使用白名单",
             "blocked_user": "用户黑名单",
@@ -4196,10 +4303,11 @@ class OmniDrawPlugin(Star):
         elif quota.get("unlimited"):
             lines.append(f"今日已用：{used} 张（不限次数）")
         elif quota.get("limit_enabled"):
+            limit_source = quota.get("limit_source") or ("user" if quota.get("is_custom_limit") else ("group" if quota.get("is_group_limit") else "global"))
             limit_text = self._format_quota_limit_text(
                 quota.get("base_limit", 0),
                 quota.get("bonus", 0),
-                bool(quota.get("is_custom_limit")),
+                limit_source,
             )
             remaining = quota.get("remaining", 0)
             reserved = quota.get("reserved", 0)
@@ -4222,9 +4330,11 @@ class OmniDrawPlugin(Star):
         self._refresh_from_native_config_if_changed()
         global_limit = self._daily_image_limit()
         user_limits = dict(getattr(self.plugin_config, "user_daily_limits", None) or {})
+        group_limits = dict(getattr(self.plugin_config, "group_daily_limits", None) or {})
         unlimited_users = self._config_id_set(getattr(self.plugin_config, "unlimited_users", []))
         if not unlimited_users:
             unlimited_users = self._config_id_set(getattr(self.plugin_config, "allowed_users", []))
+        unlimited_groups = self._config_id_set(getattr(self.plugin_config, "unlimited_groups", []))
 
         with self._usage_lock:
             stats = copy.deepcopy(self._normalize_usage_stats(self._usage_stats))
@@ -4234,8 +4344,16 @@ class OmniDrawPlugin(Star):
             "📋 每日生图限额总览",
             f"全局每日上限：{f'已启用（每人 {global_limit} 张）' if global_limit > 0 else '未启用'}",
             f"签到奖励：{'已启用' if getattr(self.plugin_config, 'enable_checkin', False) else '未启用'}",
-            f"单独用户限额：{len(user_limits)} 人",
+            f"\n按群聊限额（未设置群按全局上限）：{len(group_limits)} 个",
         ]
+        if not group_limits:
+            lines.append("（暂无按群聊限额配置）")
+        else:
+            for gid, glimit in group_limits.items():
+                note = "（群白名单生效中，不按此限额）" if gid in unlimited_groups else ""
+                lines.append(f"- 群 {gid}: 每人 {glimit} 张/日{note}")
+
+        lines.append(f"\n单独用户限额：{len(user_limits)} 人")
         if not user_limits:
             lines.append("（暂无单独用户限额配置）")
         else:
@@ -4246,7 +4364,10 @@ class OmniDrawPlugin(Star):
                 note = "（用户白名单生效中，不受限额）" if uid in unlimited_users else ""
                 bonus_note = f"+{bonus}签到" if bonus else ""
                 lines.append(f"- {uid}: {custom_limit} 张/日{bonus_note}（今日已用 {used} 张）{note}")
-        lines.append("\n用法：/设置限额 [用户ID/@用户] [张数|删除]、/删除限额 [用户ID/@用户]")
+        lines.append(
+            "\n用法：/设置限额 [用户ID/@用户] [张数|删除]、/删除限额 [用户ID/@用户]\n"
+            "　　　/设置群限额 [群号] [张数|删除]、/删除群限额 [群号]"
+        )
         yield event.plain_result("\n".join(lines))
 
     @filter.permission_type(filter.PermissionType.ADMIN)
@@ -4315,7 +4436,75 @@ class OmniDrawPlugin(Star):
             yield event.plain_result(f"{MessageEmoji.INFO} 用户 {target_uid} 当前未设置单独每日限额。")
             return
         yield event.plain_result(
-            f"{MessageEmoji.SUCCESS} 已移除用户 {target_uid} 的单独每日限额（原为 {removed} 张），将恢复按群组白名单或全局每日限额判定。"
+            f"{MessageEmoji.SUCCESS} 已移除用户 {target_uid} 的单独每日限额（原为 {removed} 张），将恢复按群聊限额或全局每日限额判定。"
+        )
+
+    @filter.permission_type(filter.PermissionType.ADMIN)
+    @filter.command("设置群限额")
+    @handle_errors
+    async def cmd_set_group_limit(
+        self,
+        event: AstrMessageEvent,
+        p1: str = "",
+        p2: str = "",
+        p3: str = "",
+    ) -> AsyncGenerator[Any, None]:
+        fallback = " ".join(str(item) for item in (p1, p2, p3) if item).strip()
+        target_gid, limit_value, action = self._parse_group_limit_command(event, "设置群限额", fallback)
+        if action in {"invalid_syntax", "missing_group"} or not target_gid:
+            hint = "私聊中请显式指定群号。" if action == "missing_group" else "示例: /设置群限额 123456789 5、/设置群限额 123456789:0、群内直接发 /设置群限额 5 或 /设置群限额 删除"
+            yield event.plain_result(
+                f"{MessageEmoji.WARNING} 用法: /设置群限额 [群号] [每人每日张数|删除]\n{hint}"
+            )
+            return
+
+        if action == "delete":
+            removed = await self._run_config_operation(self._delete_group_daily_limit, target_gid)
+            if removed is None:
+                yield event.plain_result(f"{MessageEmoji.INFO} 群 {target_gid} 当前未设置单独每日限额。")
+                return
+            yield event.plain_result(
+                f"{MessageEmoji.SUCCESS} 已取消群 {target_gid} 的每日限额（原为 {removed} 张），将恢复按全局每日限额判定。"
+            )
+            return
+
+        previous = await self._run_config_operation(self._set_group_daily_limit, target_gid, limit_value)
+        if previous is None:
+            msg = f"{MessageEmoji.SUCCESS} 已设置群 {target_gid} 的每日限额为每人 {limit_value} 张。"
+        else:
+            msg = f"{MessageEmoji.SUCCESS} 已将群 {target_gid} 的每日限额从每人 {previous} 张调整为 {limit_value} 张。"
+
+        unlimited_groups = self._config_id_set(getattr(self.plugin_config, "unlimited_groups", []))
+        if target_gid in unlimited_groups:
+            msg += f"\n{MessageEmoji.INFO} 注意：该群目前在群组白名单中，群组白名单优先级更高（群内仍不限次数）。"
+        elif limit_value == 0:
+            msg += f"\n{MessageEmoji.INFO} 设为 0 表示基础额度为 0 张（开启签到时仍可通过 /签到 领额度）。"
+        yield event.plain_result(msg)
+
+    @filter.permission_type(filter.PermissionType.ADMIN)
+    @filter.command("删除群限额")
+    @handle_errors
+    async def cmd_delete_group_limit(
+        self,
+        event: AstrMessageEvent,
+        p1: str = "",
+        p2: str = "",
+    ) -> AsyncGenerator[Any, None]:
+        fallback = " ".join(str(item) for item in (p1, p2) if item).strip()
+        payload = self._extract_command_message(event, "删除群限额", fallback).strip()
+        target_gid = payload.split()[0].strip() if payload else self._get_event_group_id(event)
+        if not target_gid:
+            yield event.plain_result(
+                f"{MessageEmoji.WARNING} 缺少群号。\n用法: /删除群限额 [群号]（在目标群内可直接发送 /删除群限额）"
+            )
+            return
+
+        removed = await self._run_config_operation(self._delete_group_daily_limit, target_gid)
+        if removed is None:
+            yield event.plain_result(f"{MessageEmoji.INFO} 群 {target_gid} 当前未设置单独每日限额。")
+            return
+        yield event.plain_result(
+            f"{MessageEmoji.SUCCESS} 已移除群 {target_gid} 的每日限额（原为 {removed} 张），将恢复按全局每日限额判定。"
         )
 
     @filter.command("人设")

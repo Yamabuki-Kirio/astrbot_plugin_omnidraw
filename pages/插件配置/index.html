@@ -192,7 +192,12 @@
                         <div class="form-group full-width">
                             <label for="usage_user_daily_limits">单独用户每日限额（覆盖默认与群白名单）</label>
                             <textarea id="usage_user_daily_limits" rows="4" class="input-modern" placeholder="10001:50&#10;10002:5"></textarea>
-                            <p class="field-hint">每行一条，格式：用户ID:张数（支持 =、：或空格分隔）。优先级：黑名单 &gt; 可使用白名单 &gt; 用户白名单 &gt; 单独用户限额 &gt; 群组白名单 &gt; 全局限额；即使未开启全局限额也会对名单内用户生效，设为 0 表示基础额度为 0 张。</p>
+                            <p class="field-hint">每行一条，格式：用户ID:张数（支持 =、：或空格分隔）。优先级：黑名单 &gt; 可使用白名单 &gt; 用户白名单 &gt; 单独用户限额 &gt; 群组白名单 &gt; 按群每日限额 &gt; 全局限额；即使未开启全局限额也会对名单内用户生效，设为 0 表示基础额度为 0 张。</p>
+                        </div>
+                        <div class="form-group full-width">
+                            <label for="usage_group_daily_limits">按群聊每日限额（该群内每人每日上限）</label>
+                            <textarea id="usage_group_daily_limits" rows="4" class="input-modern" placeholder="123456789:5&#10;987654321:10"></textarea>
+                            <p class="field-hint">每行一条，格式：群号:张数（支持 =、：或空格分隔）。未设置的群走全局上限；同一用户跨群共用今日已用张数，按当前所在群聊上限判定。即使未开启全局限额也会对名单内群生效，设为 0 表示基础额度为 0 张。</p>
                         </div>
                     </article>
 

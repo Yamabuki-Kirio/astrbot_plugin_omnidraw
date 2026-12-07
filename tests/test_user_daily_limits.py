@@ -145,11 +145,14 @@ class UserDailyLimitsModelTest(unittest.TestCase):
                     "enable_daily_limit": False,
                     "daily_image_limit": 20,
                     "user_daily_limits": "10001 = 50\n10002:0",
+                    "group_daily_limits": "123456:5\n654321 = 0",
                 }
             }
             cfg = models.PluginConfig.from_dict(payload, td, cleanup_persona_refs=False)
             self.assertEqual(cfg.user_daily_limits, {"10001": 50, "10002": 0})
+            self.assertEqual(cfg.group_daily_limits, {"123456": 5, "654321": 0})
             self.assertEqual(payload["usage_config"]["user_daily_limits"], "10001:50\n10002:0")
+            self.assertEqual(payload["usage_config"]["group_daily_limits"], "123456:5\n654321:0")
 
 
 class UserDailyLimitsPluginTest(unittest.IsolatedAsyncioTestCase):
@@ -462,6 +465,150 @@ class UserDailyLimitsPluginTest(unittest.IsolatedAsyncioTestCase):
         page_cfg = await self.plugin.get_page_config_handler()
         self.assertEqual(page_cfg["usage_config"]["user_daily_limits"], "")
 
+    async def test_group_daily_limits_cross_group_shared_usage_and_global_fallback(self):
+        # A 群未设置，走全局默认 13 张；B 群（2002）设置为每用户 5 张
+        await self._save({
+            "usage_config": {
+                "enable_daily_limit": True,
+                "daily_image_limit": 13,
+                "group_daily_limits": "2002:5",
+            }
+        })
+        ev_u1_a = _FakeEvent("10001", group_id="1001")
+        ev_u1_b = _FakeEvent("10001", group_id="2002")
+        ev_u2_b = _FakeEvent("10002", group_id="2002")
+
+        # 10001 在 A 群画 5 张后，去 B 群即达到 5/5（共用已用张数，按当前群上限判定）
+        err, res = self.plugin._reserve_image_quota(ev_u1_a, 5)
+        self.assertEqual((err, res), ("", 5))
+        self.plugin._complete_image_quota(ev_u1_a, res, 5)
+
+        err_b, res_b = self.plugin._reserve_image_quota(ev_u1_b, 1)
+        self.assertIn("已使用 5/5 张（本群限额）", err_b)
+        self.assertIn("剩余 0 张", err_b)
+        self.assertEqual(res_b, 0)
+
+        # 但 10001 回到 A 群仍可继续画剩余 8 张
+        err_a2, res_a2 = self.plugin._reserve_image_quota(ev_u1_a, 8)
+        self.assertEqual((err_a2, res_a2), ("", 8))
+        self.plugin._complete_image_quota(ev_u1_a, res_a2, 8)
+
+        # B 群另一个成员 10002 拥有自己独立的 5 张额度
+        err_u2, res_u2 = self.plugin._reserve_image_quota(ev_u2_b, 5)
+        self.assertEqual((err_u2, res_u2), ("", 5))
+        self.plugin._complete_image_quota(ev_u2_b, res_u2, 5)
+
+        # 若 10003 在 B 群画满 5 张后去 A 群，仍可继续画剩余 8 张（合计 13 张）
+        ev_u3_b = _FakeEvent("10003", group_id="2002")
+        ev_u3_a = _FakeEvent("10003", group_id="1001")
+        err3_b, res3_b = self.plugin._reserve_image_quota(ev_u3_b, 5)
+        self.assertEqual((err3_b, res3_b), ("", 5))
+        self.plugin._complete_image_quota(ev_u3_b, res3_b, 5)
+        err3_a, res3_a = self.plugin._reserve_image_quota(ev_u3_a, 8)
+        self.assertEqual((err3_a, res3_a), ("", 8))
+        self.plugin._complete_image_quota(ev_u3_a, res3_a, 8)
+        err3_a_over, _ = self.plugin._reserve_image_quota(ev_u3_a, 1)
+        self.assertIn("已使用 13/13 张", err3_a_over)
+
+    async def test_group_limits_priority_global_off_and_zero_checkin(self):
+        # 全局关闭限额，仅给群 2002 设 0 张、群 3003 设 4 张，同时开启签到
+        await self._save({
+            "permission_config": {
+                "allowed_users": "10002",
+                "unlimited_groups": "4004",
+            },
+            "usage_config": {
+                "enable_daily_limit": False,
+                "daily_image_limit": 20,
+                "user_daily_limits": "10005:8",
+                "group_daily_limits": "2002:0\n3003:4\n4004:3",
+                "enable_checkin": True,
+                "checkin_bonus_min": 2,
+                "checkin_bonus_max": 2,
+            },
+        })
+
+        # 未配置的群 1001 不限次数
+        self.assertEqual(self.plugin._reserve_image_quota(_FakeEvent("10001", group_id="1001"), 10), ("", 0))
+
+        # 用户白名单 10002 在群 2002 仍不限次数
+        self.assertEqual(self.plugin._reserve_image_quota(_FakeEvent("10002", group_id="2002"), 10), ("", 0))
+
+        # 单独用户限额 10005（8 张）高于群限额 3003（4 张）
+        s_user = self.plugin._image_quota_state(_FakeEvent("10005", group_id="3003"))
+        self.assertEqual(s_user["limit_source"], "user")
+        self.assertEqual(s_user["base_limit"], 8)
+
+        # 群组白名单 4004 高于 group_daily_limits
+        self.assertEqual(self.plugin._reserve_image_quota(_FakeEvent("10001", group_id="4004"), 10), ("", 0))
+
+        # 群 2002 设为 0 张：拦截并允许 /签到 领 2 张后放行
+        ev_zero = _FakeEvent("10009", group_id="2002")
+        err_z, _ = self.plugin._reserve_image_quota(ev_zero, 1)
+        self.assertIn("0/0 张（本群限额）", err_z)
+
+        checkin_out = await self._collect(self.plugin.cmd_checkin(ev_zero))
+        self.assertIn("本群限额 0 + 签到 2", checkin_out[0])
+        err_after, res_after = self.plugin._reserve_image_quota(ev_zero, 2)
+        self.assertEqual((err_after, res_after), ("", 2))
+        self.plugin._complete_image_quota(ev_zero, res_after, 2)
+        self.assertEqual(self.plugin._current_usage_stats()["users"]["10009"]["access_level"], "group_limit")
+
+    async def test_group_limit_chat_commands_and_page_roundtrip(self):
+        # 在 B 群内直接省略群号：/设置群限额 5
+        out_cur = await self._collect(
+            self.plugin.cmd_set_group_limit(_FakeEvent("90001", group_id="2002", is_admin=True), "5")
+        )
+        self.assertIn("群 2002", out_cur[0])
+        self.assertIn("每人 5 张", out_cur[0])
+        self.assertEqual(self.plugin.plugin_config.group_daily_limits["2002"], 5)
+
+        # 显式指定群号（冒号写法 + 群白名单提醒）
+        await self._save({"permission_config": {"unlimited_groups": "4004"}})
+        out_wl = await self._collect(
+            self.plugin.cmd_set_group_limit(
+                _FakeEvent("90001", message_str="/设置群限额 4004:8", is_admin=True), "4004:8"
+            )
+        )
+        self.assertIn("群组白名单", out_wl[0])
+
+        # 私聊省略群号应提示用法
+        out_priv = await self._collect(
+            self.plugin.cmd_set_group_limit(_FakeEvent("90001", group_id="", is_admin=True), "5")
+        )
+        self.assertIn("私聊中请显式指定群号", out_priv[0])
+
+        # /查看限额 展示按群聊限额
+        view_out = await self._collect(self.plugin.cmd_view_user_limits(_FakeEvent("90001", is_admin=True)))
+        self.assertIn("按群聊限额", view_out[0])
+        self.assertIn("群 2002: 每人 5 张/日", view_out[0])
+        self.assertIn("群白名单生效中", view_out[0])
+
+        # /额度 在群 2002 显示「本群限额」
+        self.plugin._record_generated_images(_FakeEvent("10001", group_id="2002"), 2)
+        quota_out = await self._collect(self.plugin.cmd_quota(_FakeEvent("10001", group_id="2002", message_str="/额度")))
+        self.assertIn("群聊每日限额", quota_out[0])
+        self.assertIn("2/5 张（本群限额）", quota_out[0])
+        self.assertIn("剩余 3 张", quota_out[0])
+
+        # /删除群限额（群内省略群号） & Page 往返与清空
+        del_out = await self._collect(
+            self.plugin.cmd_delete_group_limit(_FakeEvent("90001", group_id="2002", is_admin=True))
+        )
+        self.assertIn("已移除群 2002", del_out[0])
+        self.assertNotIn("2002", self.plugin.plugin_config.group_daily_limits)
+
+        await self._save({"usage_config": {"group_daily_limits": "2002:5\n3003:10"}})
+        self.assertTrue(self.plugin._has_config_payload({"usage_config": {"group_daily_limits": "2002:5"}}))
+        stats = self.plugin._usage_stats_for_page()
+        self.assertEqual(stats["quota"]["group_daily_limits"], {"2002": 5, "3003": 10})
+        self.assertEqual(stats["quota"]["group_limit_count"], 2)
+        self.assertEqual(stats["users"][0]["group_limit"], 5)
+
+        await self._save({"usage_config": {"group_daily_limits": ""}})
+        self.assertEqual(self.plugin.plugin_config.group_daily_limits, {})
+        self.assertEqual((await self.plugin.get_page_config_handler())["usage_config"]["group_daily_limits"], "")
+
     def test_frontend_html_bindings_and_js_helpers_contract(self):
         page_dir = Path(__file__).resolve().parents[1] / "pages" / "插件配置"
         html = (page_dir / "index.html").read_text(encoding="utf-8")
@@ -472,6 +619,7 @@ class UserDailyLimitsPluginTest(unittest.IsolatedAsyncioTestCase):
         bound_ids = set(re.findall(r'byId\("([^"$]+)"\)', js))
         self.assertTrue(bound_ids.issubset(set(ids)), f"Missing controls: {bound_ids - set(ids)}")
         self.assertIn("usage_user_daily_limits", ids)
+        self.assertIn("usage_group_daily_limits", ids)
 
         # 用 Node 验证 app.js 中的解析与校验函数语法及行为
         try:
@@ -490,6 +638,7 @@ class UserDailyLimitsPluginTest(unittest.IsolatedAsyncioTestCase):
                         "if(parsed['10001']!==50||parsed['10002']!==0||parsed['10003']!==12) throw new Error('parse mismatch');"
                         "if(ctx.normalizeUserDailyLimitsText('10001 = 50\\n10002 0')!=='10001:50\\n10002:0') throw new Error('format mismatch');"
                         "if(!ctx.validateUserDailyLimitsText('10001:bad')) throw new Error('expected invalid error');"
+                        "if(!ctx.validateDailyLimitsText('123456:bad','按群聊限额','123456789:5').includes('群号:张数')) throw new Error('expected group error');"
                         "if(ctx.validateUserDailyLimitsText('# comment\\n10001:5')) throw new Error('unexpected error');"
                         "console.log('OK');"
                     ),
