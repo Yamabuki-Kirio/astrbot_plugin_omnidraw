@@ -189,6 +189,11 @@
                             <label for="usage_daily_limit">每人每日上限</label>
                             <input type="number" id="usage_daily_limit" class="input-modern" min="0" />
                         </div>
+                        <div class="form-group full-width">
+                            <label for="usage_user_daily_limits">单独用户每日限额（覆盖默认与群白名单）</label>
+                            <textarea id="usage_user_daily_limits" rows="4" class="input-modern" placeholder="10001:50&#10;10002:5"></textarea>
+                            <p class="field-hint">每行一条，格式：用户ID:张数（支持 =、：或空格分隔）。优先级：黑名单 &gt; 可使用白名单 &gt; 用户白名单 &gt; 单独用户限额 &gt; 群组白名单 &gt; 全局限额；即使未开启全局限额也会对名单内用户生效，设为 0 表示基础额度为 0 张。</p>
+                        </div>
                     </article>
 
                     <article class="card">

@@ -21,6 +21,7 @@ const mockConfig = {
     usage_config: {
         enable_daily_limit: false,
         daily_image_limit: 20,
+        user_daily_limits: "",
         enable_checkin: false,
         checkin_bonus_min: 1,
         checkin_bonus_max: 3
@@ -96,6 +97,7 @@ let state = {
     usage_config: {
         enable_daily_limit: false,
         daily_image_limit: 20,
+        user_daily_limits: "",
         enable_checkin: false,
         checkin_bonus_min: 1,
         checkin_bonus_max: 3
@@ -271,6 +273,59 @@ function normalizePermissionConfig(value = {}) {
     };
 }
 
+const USER_DAILY_LIMIT_LINE_RE = /^([^\s:：=]+)\s*(?:[:：=]|\s+)\s*(\d+)$/;
+
+function parseUserDailyLimits(value = "") {
+    const limits = {};
+    if (!value) return limits;
+    if (typeof value === "object" && !Array.isArray(value)) {
+        Object.entries(value).forEach(([rawUid, rawLimit]) => {
+            const uid = String(rawUid || "").trim();
+            if (!uid || /\s/.test(uid) || typeof rawLimit === "boolean") return;
+            const limitText = String(rawLimit ?? "").trim();
+            if (/^\d+$/.test(limitText)) {
+                limits[uid] = parseInt(limitText, 10);
+            }
+        });
+        return limits;
+    }
+    const entries = Array.isArray(value)
+        ? value.map((item) => String(item || ""))
+        : String(value || "").split(/[\r\n,，;；]+/);
+    entries.forEach((rawEntry) => {
+        const entry = String(rawEntry || "").trim();
+        if (!entry || entry.startsWith("#")) return;
+        const match = USER_DAILY_LIMIT_LINE_RE.exec(entry);
+        if (!match) return;
+        const uid = match[1].trim();
+        if (uid) limits[uid] = parseInt(match[2], 10);
+    });
+    return limits;
+}
+
+function formatUserDailyLimits(limits = {}) {
+    return Object.entries(limits)
+        .filter(([uid, limit]) => String(uid || "").trim() && Number.isInteger(limit) && limit >= 0)
+        .map(([uid, limit]) => `${String(uid).trim()}:${limit}`)
+        .join("\n");
+}
+
+function normalizeUserDailyLimitsText(value = "") {
+    return formatUserDailyLimits(parseUserDailyLimits(value));
+}
+
+function validateUserDailyLimitsText(value = "") {
+    const entries = String(value || "").split(/[\r\n,，;；]+/);
+    for (let index = 0; index < entries.length; index += 1) {
+        const entry = String(entries[index] || "").trim();
+        if (!entry || entry.startsWith("#")) continue;
+        if (!USER_DAILY_LIMIT_LINE_RE.test(entry)) {
+            return `单独用户限额第 ${index + 1} 项格式无效「${entry}」，请使用「用户ID:张数」（如 10001:50）`;
+        }
+    }
+    return "";
+}
+
 function normalizeUsageConfig(value = {}) {
     const limit = parseInt(value.daily_image_limit ?? 20, 10);
     const bonusMin = parseInt(value.checkin_bonus_min ?? 1, 10);
@@ -280,6 +335,7 @@ function normalizeUsageConfig(value = {}) {
     return {
         enable_daily_limit: normalizeBool(value.enable_daily_limit),
         daily_image_limit: Number.isFinite(limit) && limit >= 0 ? limit : 20,
+        user_daily_limits: normalizeUserDailyLimitsText(value.user_daily_limits ?? ""),
         enable_checkin: normalizeBool(value.enable_checkin),
         checkin_bonus_min: normalizedMin,
         checkin_bonus_max: Math.max(normalizedMin, normalizedMax)
@@ -320,6 +376,9 @@ function normalizeUsageStats(value = {}) {
             checkin_at: parseInt(user.checkin_at || 0, 10) || 0,
             group_id: String(user.group_id || "").trim(),
             access_level: String(user.access_level || "limited").trim(),
+            custom_limit: user.custom_limit === undefined || user.custom_limit === null || user.custom_limit === ""
+                ? null
+                : (Number.isFinite(parseInt(user.custom_limit, 10)) && parseInt(user.custom_limit, 10) >= 0 ? parseInt(user.custom_limit, 10) : null),
             last_at: parseInt(user.last_at || 0, 10) || 0
         }))
         .filter((user) => user.user_id)
@@ -528,6 +587,7 @@ function usageAccessLabel(level) {
         usable_user: "可使用白名单",
         unlimited_user: "用户白名单",
         unlimited_group: "群白名单",
+        custom_limit: "单独限额",
         not_usable_user: "未在可使用白名单",
         blocked_user: "黑名单"
     }[level] || "受限");
@@ -540,9 +600,19 @@ function renderUsageStats() {
     byId("usage-stat-date").textContent = stats.date || "今日";
     byId("usage-stat-total").textContent = stats.total || 0;
     byId("usage-stat-users").textContent = (stats.users || []).length;
-    byId("usage-stat-limit").textContent = state.usage_config.enable_daily_limit
-        ? `${state.usage_config.daily_image_limit} 张/人${state.usage_config.enable_checkin ? " + 签到" : ""}`
-        : "不限";
+    const customLimitsMap = parseUserDailyLimits(state.usage_config.user_daily_limits);
+    const customLimitCount = Object.keys(customLimitsMap).length;
+    const limitParts = [];
+    if (state.usage_config.enable_daily_limit) {
+        limitParts.push(`${state.usage_config.daily_image_limit} 张/人`);
+    }
+    if (customLimitCount > 0) {
+        limitParts.push(`单独 ${customLimitCount} 人`);
+    }
+    if (state.usage_config.enable_checkin && limitParts.length) {
+        limitParts.push("签到");
+    }
+    byId("usage-stat-limit").textContent = limitParts.length ? limitParts.join(" + ") : "不限";
 
     const container = byId("usage-users-container");
     if (!container) return;
@@ -551,13 +621,27 @@ function renderUsageStats() {
         const label = user.display_name && user.display_name !== user.user_id
             ? `${escapeHtml(user.display_name)} · ${escapeHtml(user.user_id)}`
             : escapeHtml(user.user_id);
-        const accessLabel = usageAccessLabel(user.access_level);
-        const isUnlimited = user.access_level === "unlimited_user" || user.access_level === "unlimited_group";
-        const effectiveLimit = (state.usage_config.daily_image_limit || 0) + (user.bonus || 0);
-        const quotaText = state.usage_config.enable_daily_limit
-            ? (isUnlimited ? `${user.count} · 不限` : `${user.count}/${effectiveLimit}`)
-            : `${user.count}`;
+        const hasLiveCustom = Object.hasOwn(customLimitsMap, user.user_id);
+        const customLimit = hasLiveCustom
+            ? customLimitsMap[user.user_id]
+            : (Number.isInteger(user.custom_limit) ? user.custom_limit : null);
+        const effectiveAccessLevel = hasLiveCustom && user.access_level !== "unlimited_user" && user.access_level !== "blocked_user" && user.access_level !== "not_usable_user"
+            ? "custom_limit"
+            : user.access_level;
+        const accessLabel = usageAccessLabel(effectiveAccessLevel);
+        const isUnlimited = effectiveAccessLevel === "unlimited_user" || effectiveAccessLevel === "unlimited_group";
+        let quotaText = `${user.count}`;
+        if (!isUnlimited) {
+            if (customLimit !== null) {
+                quotaText = `${user.count}/${customLimit + (user.bonus || 0)}`;
+            } else if (state.usage_config.enable_daily_limit) {
+                quotaText = `${user.count}/${(state.usage_config.daily_image_limit || 0) + (user.bonus || 0)}`;
+            }
+        } else {
+            quotaText = state.usage_config.enable_daily_limit || customLimitCount > 0 ? `${user.count} · 不限` : `${user.count}`;
+        }
         const meta = [`最后生成 ${formatUsageTime(user.last_at)}`, accessLabel];
+        if (customLimit !== null && effectiveAccessLevel === "unlimited_user") meta.push(`单独限额 ${customLimit}（被白名单豁免）`);
         if (user.group_id) meta.push(`群 ${escapeHtml(user.group_id)}`);
         if (user.bonus) meta.push(`签到 +${user.bonus}`);
         if (user.checkin_at) meta.push(`签到 ${formatUsageTime(user.checkin_at)}`);
@@ -1111,6 +1195,7 @@ function bindBasicFields() {
     byId("perm_unlimited_groups").value = state.permission_config.unlimited_groups || "";
     byId("usage_enable").checked = Boolean(state.usage_config.enable_daily_limit);
     byId("usage_daily_limit").value = state.usage_config.daily_image_limit ?? 20;
+    byId("usage_user_daily_limits").value = state.usage_config.user_daily_limits || "";
     byId("usage_checkin_enable").checked = Boolean(state.usage_config.enable_checkin);
     byId("usage_checkin_min").value = state.usage_config.checkin_bonus_min ?? 1;
     byId("usage_checkin_max").value = state.usage_config.checkin_bonus_max ?? 3;
@@ -1164,6 +1249,7 @@ function readBasicFields() {
     });
     state.usage_config.enable_daily_limit = byId("usage_enable").checked;
     state.usage_config.daily_image_limit = readNonnegativeIntInput("usage_daily_limit", 20);
+    state.usage_config.user_daily_limits = normalizeUserDailyLimitsText(byId("usage_user_daily_limits").value);
     state.usage_config.enable_checkin = byId("usage_checkin_enable").checked;
     state.usage_config.checkin_bonus_min = readNonnegativeIntInput("usage_checkin_min", 0);
     state.usage_config.checkin_bonus_max = readNonnegativeIntInput("usage_checkin_max", 0);
@@ -1232,6 +1318,8 @@ function isCompleteCustomEndpoint(value) {
 }
 
 function validateConfig() {
+    const customLimitsError = validateUserDailyLimitsText(byId("usage_user_daily_limits").value);
+    if (customLimitsError) return customLimitsError;
     const checkinMin = readNonnegativeIntInput("usage_checkin_min", 0);
     const checkinMax = readNonnegativeIntInput("usage_checkin_max", 0);
     if (byId("usage_checkin_enable").checked && checkinMax < checkinMin) return "签到奖励最大张数不能小于最小张数";

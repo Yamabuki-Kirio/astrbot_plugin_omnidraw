@@ -104,6 +104,7 @@ class PluginConfig:
     show_generation_time: bool
     show_request_model: bool
     max_reference_terms: int = DEFAULT_MAX_REFERENCE_TERMS
+    user_daily_limits: Dict[str, int] = field(default_factory=dict)
 
     @classmethod
     def from_dict(
@@ -203,6 +204,7 @@ class PluginConfig:
 
         enable_daily_limit = _to_bool(usage_conf.get("enable_daily_limit", False))
         daily_image_limit = _to_int(usage_conf.get("daily_image_limit", 20), 20, minimum=0)
+        user_daily_limits = parse_user_daily_limits(usage_conf.get("user_daily_limits", ""))
         enable_checkin = _to_bool(usage_conf.get("enable_checkin", False))
         checkin_bonus_min = _to_int(usage_conf.get("checkin_bonus_min", 1), 1, minimum=0)
         checkin_bonus_max = _to_int(usage_conf.get("checkin_bonus_max", 3), 3, minimum=0)
@@ -210,6 +212,7 @@ class PluginConfig:
             checkin_bonus_max = checkin_bonus_min
         usage_conf["enable_daily_limit"] = enable_daily_limit
         usage_conf["daily_image_limit"] = daily_image_limit
+        usage_conf["user_daily_limits"] = format_user_daily_limits(user_daily_limits)
         usage_conf["enable_checkin"] = enable_checkin
         usage_conf["checkin_bonus_min"] = checkin_bonus_min
         usage_conf["checkin_bonus_max"] = checkin_bonus_max
@@ -298,6 +301,7 @@ class PluginConfig:
             show_generation_time=_to_bool(config_dict.get("show_generation_time", False)),
             show_request_model=_to_bool(config_dict.get("show_request_model", False)),
             max_reference_terms=max_reference_terms,
+            user_daily_limits=user_daily_limits,
         )
 
     def get_provider(self, provider_id: str) -> Optional[ProviderConfig]:
@@ -478,6 +482,60 @@ def _parse_chain(value: Any) -> List[str]:
 
 def _parse_allowed_users(value: Any) -> List[str]:
     return _split_csv_or_lines(value)
+
+
+_USER_DAILY_LIMIT_LINE_RE = re.compile(r"^([^\s:：=]+)\s*(?:[:：=]|\s+)\s*(\d+)$")
+
+
+def parse_user_daily_limits(value: Any) -> Dict[str, int]:
+    """解析单独用户每日限额配置（支持多行文本、列表或字典）。"""
+    limits: Dict[str, int] = {}
+    if not value:
+        return limits
+    if isinstance(value, dict):
+        for raw_uid, raw_limit in value.items():
+            user_id = str(raw_uid or "").strip()
+            if not user_id or any(ch.isspace() for ch in user_id) or isinstance(raw_limit, bool):
+                continue
+            limit_text = str(raw_limit).strip()
+            if re.fullmatch(r"\d+", limit_text):
+                limits[user_id] = int(limit_text)
+        return limits
+
+    if isinstance(value, (list, tuple)):
+        entries = [str(item or "") for item in value]
+    else:
+        entries = re.split(r"[\r\n,，;；]+", str(value))
+
+    for raw_entry in entries:
+        entry = str(raw_entry or "").strip()
+        if not entry or entry.startswith("#"):
+            continue
+        match = _USER_DAILY_LIMIT_LINE_RE.match(entry)
+        if not match:
+            continue
+        user_id, raw_limit = match.group(1).strip(), match.group(2)
+        if user_id:
+            limits[user_id] = int(raw_limit)
+    return limits
+
+
+def format_user_daily_limits(limits: Dict[str, int]) -> str:
+    """将单独用户限额字典格式化为规范化的多行配置文本。"""
+    if not isinstance(limits, dict) or not limits:
+        return ""
+    lines = []
+    for raw_uid, raw_limit in limits.items():
+        user_id = str(raw_uid or "").strip()
+        if not user_id or isinstance(raw_limit, bool):
+            continue
+        try:
+            limit = int(raw_limit)
+        except (TypeError, ValueError):
+            continue
+        if limit >= 0:
+            lines.append(f"{user_id}:{limit}")
+    return "\n".join(lines)
 
 
 def _merge_unique_values(*values: Any) -> List[str]:
