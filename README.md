@@ -41,3 +41,7 @@
 ## 项目来源
 
 基于 [diaomin66/astrbot_plugin_omnidraw](https://github.com/diaomin66/astrbot_plugin_omnidraw) 二次开发。第三方组件及许可见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
+
+## 关于 Anthropic 的使用声明
+
+本仓库维护者 Yamabuki-Kirio 请求 Anthropic 及其关联方不要抓取或使用本仓库内容进行模型训练、微调、蒸馏或评测。此声明仅表达维护者意愿，不修改现有许可，也不增加任何使用限制。
