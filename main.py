@@ -58,6 +58,14 @@ from .constants import (
     MAX_IMAGE_BYTES,
     MessageEmoji,
 )
+from pathlib import Path
+import random
+from .core.content_guard import (
+    ContentGuard,
+    DEFAULT_ALLOW_MARGIN,
+    DEFAULT_THRESHOLD,
+)
+from .core.moderation import try_group_ban
 from .core.chain_manager import ChainManager, ChainRunResult
 from .core.image_options import is_gif_request, normalize_gif_options
 from .core.parser import CommandParser
@@ -98,6 +106,17 @@ MAX_PAGE_IMAGE_TOKENS = 4096
 NATIVE_ACTIVE_PERSONA_FILE_PREFIX = "files/persona_config/persona_ref_image/"
 CACHE_DIR_NAMES = ("temp_images", "user_refs")
 PLUGIN_RESULT_ERROR_MAX_LENGTH = 240
+
+
+class BlockedImageError(Exception):
+    """输入图片或参考图命中本地黑名单拦截。"""
+
+    def __init__(self, result: Any, *, banned: bool = False):
+        self.result = result
+        self.reply = str(getattr(result, "reply", "") or "该图片已被禁止")
+        self.rule_name = str(getattr(result, "rule_name", "") or "")
+        self.banned = bool(banned)
+        super().__init__(self.reply)
 MAX_REFERENCE_IMAGES_PER_REQUEST = 14
 MAX_REMOTE_REDIRECTS = 3
 MASKED_API_KEY_PREFIX = "••••"
@@ -177,6 +196,13 @@ CONFIG_KEYS = {
     "verbose_report",
     "show_generation_time",
     "show_request_model",
+    "enable_content_guard",
+    "guard_threshold",
+    "guard_allow_margin",
+    "guard_ban_seconds",
+    "guard_ban_probability",
+    "guard_model_path",
+    "guard_shared_data_dir",
     "persona_name",
     "persona_base_prompt",
     "persona_ref_image",
@@ -975,12 +1001,82 @@ class OmniDrawPlugin(Star):
         self.raw_config = candidate
         self.plugin_config = config
         self.persona_manager, self.video_manager, self.prompt_optimizer = managers
+        self._sync_content_guard_from_config(candidate)
         schedule_fields = ("enable_scheduled_cleanup", "scheduled_cleanup_interval_hours")
         size_fields = ("enable_size_limit_cleanup", "max_cache_size_mb")
         if previous is None or any(getattr(previous, key) != getattr(config, key) for key in schedule_fields):
             self._restart_cache_cleanup_task()
         if previous is None or any(getattr(previous, key) != getattr(config, key) for key in size_fields):
             self._prune_cache_if_needed("config_reload")
+
+    def _sync_content_guard_from_config(self, raw_config: Dict[str, Any]) -> None:
+        cfg = raw_config if isinstance(raw_config, dict) else {}
+        self._enable_content_guard = bool(cfg.get("enable_content_guard", True))
+        try:
+            self._guard_ban_seconds = max(0, min(2592000, int(cfg.get("guard_ban_seconds", 30))))
+        except (TypeError, ValueError):
+            self._guard_ban_seconds = 30
+        try:
+            raw_prob = cfg.get("guard_ban_probability", 0.5)
+            self._guard_ban_probability = (
+                0.5 if isinstance(raw_prob, bool) else max(0.0, min(1.0, float(raw_prob)))
+            )
+        except (TypeError, ValueError):
+            self._guard_ban_probability = 0.5
+        raw_th = cfg.get("guard_threshold", DEFAULT_THRESHOLD)
+        raw_mg = cfg.get("guard_allow_margin", DEFAULT_ALLOW_MARGIN)
+        try:
+            th = float(raw_th if raw_th is not None and str(raw_th).strip() != "" else DEFAULT_THRESHOLD)
+        except (TypeError, ValueError):
+            th = DEFAULT_THRESHOLD
+        try:
+            mg = float(raw_mg if raw_mg is not None and str(raw_mg).strip() != "" else DEFAULT_ALLOW_MARGIN)
+        except (TypeError, ValueError):
+            mg = DEFAULT_ALLOW_MARGIN
+        model_path = str(cfg.get("guard_model_path", "") or "").strip()
+        shared_dir = str(cfg.get("guard_shared_data_dir", "") or "").strip()
+        target_root = Path(shared_dir) if shared_dir else (Path(self.data_dir).parent / "pic_toolbox")
+
+        existing = getattr(self, "_guard", None)
+        if existing is None or Path(existing.data_root) != target_root:
+            self._guard = ContentGuard(
+                target_root,
+                model_path=model_path,
+                default_threshold=th,
+                allow_margin=mg,
+            )
+        else:
+            existing.update_defaults(default_threshold=th, allow_margin=mg, model_path=model_path)
+
+    async def _enforce_image_guard(
+        self,
+        event: Optional[AstrMessageEvent],
+        image_paths: Iterable[str],
+        cmd_label: str,
+    ) -> None:
+        if not getattr(self, "_enable_content_guard", False):
+            return
+        guard = getattr(self, "_guard", None)
+        if guard is None:
+            return
+        for path in image_paths or ():
+            if not path or str(path).lower().startswith(("http://", "https://", "data:")):
+                continue
+            try:
+                res = await asyncio.to_thread(guard.check_image, path, cmd_label)
+            except Exception as exc:
+                logger.warning(f"[OmniDraw] 图片拦截检查异常（已放行）: {exc}")
+                continue
+            if not res.blocked:
+                continue
+            ban_duration = res.ban_seconds if res.ban_seconds is not None else self._guard_ban_seconds
+            roll_ban = event is not None and ban_duration > 0 and random.random() < self._guard_ban_probability
+            banned = False
+            ban_reason = "prob_text"
+            if roll_ban:
+                banned, ban_reason = await try_group_ban(event, ban_duration)
+            guard.record_check(cmd_label, res, banned=banned, ban_reason=ban_reason)
+            raise BlockedImageError(res, banned=banned)
 
     def _cleanup_persona_refs(self) -> None:
         # Delete retired references only after the new configuration has committed.
@@ -1364,6 +1460,14 @@ class OmniDrawPlugin(Star):
             )
             status_code = 200 if result.get("success") else 500
             return jsonify(result), status_code
+        except BlockedImageError as exc:
+            return jsonify({
+                "success": False,
+                "blocked": True,
+                "banned": exc.banned,
+                "message": exc.reply,
+                "images": [],
+            }), 403
         except Exception as exc:
             logger.error(f"[OmniDraw] 插件生图 API 失败: {exc}", exc_info=True)
             return jsonify({
@@ -3745,6 +3849,9 @@ class OmniDrawPlugin(Star):
                         else []
                     )
                 )
+                # 先处理并拦截输入/引用参考图，避免为屏蔽图片浪费副脑优化调用。
+                safe_refs = await self._process_and_save_images(raw_refs, session=session)
+                await self._enforce_image_guard(event, safe_refs, "生图")
                 # [patched] 文本生图不锁定人物外貌。
                 # 参考图在这里是素材，可能是一只猫、一栋楼、一件衣服，不一定是人物；
                 # 无条件锁定会要求"发色/瞳色/服装/体型与参考图一致"，对非人物主体是错位的。
@@ -3755,7 +3862,6 @@ class OmniDrawPlugin(Star):
                     else await self.prompt_optimizer.optimize(prompt, count, session=session)
                 )
                 optimized_actions = self._normalize_plugin_prompts(optimized_actions, prompt, count)
-                safe_refs = await self._process_and_save_images(raw_refs, session=session)
                 if event is not None and refs is None:
                     optimized_actions = [self._bind_avatar_prompt(event, item, raw_refs, safe_refs) for item in optimized_actions]
                 leased_paths = self._lease_cache_paths(safe_refs)
@@ -3826,10 +3932,13 @@ class OmniDrawPlugin(Star):
                 # [patched] 人设参考图与本次消息里的参考图合并，而不是互相替换
                 _persona_refs = list(self.plugin_config.persona_ref_images or [])
                 _extra_refs = list(raw_refs or [])
-                # 人设图在前、本次消息的图在后。两条来源都要一起截断：
-                # 只截合并分支的话，人设图本身超过上限时仍会在
-                # _process_and_save_images 里直接抛 ValueError，整次生图失败。
-                target_refs = (_persona_refs + _extra_refs)[:MAX_REFERENCE_IMAGES_PER_REQUEST]
+                # 仅审查用户传入/引用/转发的参考图，不误拦 Bot 自身人设参考图。
+                if _extra_refs:
+                    _extra_safe = await self._process_and_save_images(_extra_refs, session=session)
+                    await self._enforce_image_guard(event, _extra_safe, "自拍")
+                    target_refs = (_persona_refs + _extra_safe)[:MAX_REFERENCE_IMAGES_PER_REQUEST]
+                else:
+                    target_refs = _persona_refs[:MAX_REFERENCE_IMAGES_PER_REQUEST]
                 # [patched] 有参考图时告知副脑，避免它另编人物长相
                 # [patched] 按"谁在持机"决定构图自由度：
                 #   明确让别人/他物持机 → 第三人称视角，放开全身；
@@ -4663,6 +4772,7 @@ class OmniDrawPlugin(Star):
                 paths = await self._process_and_save_images(raw_refs)
                 if len(paths) != len(raw_refs):
                     raise ValueError("部分参考图读取失败，原词条未修改")
+                await self._enforce_image_guard(event, paths, "参考图")
                 leased = self._lease_cache_paths(paths)
                 try:
                     images = await asyncio.to_thread(self._snapshot_reference_images, paths)
@@ -4671,6 +4781,11 @@ class OmniDrawPlugin(Star):
                 finally:
                     self._release_cache_paths(leased)
                 message = f"已保存参考词条「{name}」：{len(images)} 张。同名保存会整组替换。试试 /画 {name}。"
+        except BlockedImageError as exc:
+            self._stop_event_if_possible(event)
+            if not exc.banned:
+                yield event.plain_result(exc.reply)
+            return
         except ValueError as exc:
             message = str(exc)
         except (OSError, sqlite3.Error):
@@ -4729,6 +4844,7 @@ class OmniDrawPlugin(Star):
                     event, raw_refs, kwargs, prompt, return_bindings=True,
                 )
                 safe_refs = await self._process_and_save_images(raw_refs, session=session)
+                await self._enforce_image_guard(event, safe_refs, cmd_name)
                 kwargs = self._sanitize_generation_kwargs(kwargs)
                 prompt = self._bind_named_reference_prompt(prompt, named_bindings, raw_refs, safe_refs)
                 prompt = self._bind_avatar_prompt(event, prompt, raw_refs, safe_refs, cmd_name)
@@ -4770,6 +4886,11 @@ class OmniDrawPlugin(Star):
         except asyncio.CancelledError:
             self._release_image_quota(event, reserved_count)
             raise
+        except BlockedImageError as exc:
+            self._release_image_quota(event, reserved_count)
+            if not exc.banned:
+                yield event.plain_result(exc.reply)
+            self._stop_event_if_possible(event)
         except Exception as exc:
             self._release_image_quota(event, reserved_count)
             yield event.plain_result(
@@ -4869,6 +4990,7 @@ class OmniDrawPlugin(Star):
                     event, raw_refs, kwargs, prompt, return_bindings=True,
                 )
                 safe_refs = await self._process_and_save_images(raw_refs, session=session)
+                await self._enforce_image_guard(event, safe_refs, command)
                 if use_gif:
                     kwargs["output_format"] = "gif"
                 kwargs = self._sanitize_generation_kwargs(kwargs)
@@ -4915,6 +5037,12 @@ class OmniDrawPlugin(Star):
         except asyncio.CancelledError:
             self._release_image_quota(event, reserved_count)
             raise
+        except BlockedImageError as exc:
+            self._release_image_quota(event, reserved_count)
+            if not exc.banned:
+                yield event.plain_result(exc.reply)
+            self._stop_event_if_possible(event)
+            return
         except Exception:
             self._release_image_quota(event, reserved_count)
             raise
@@ -4964,6 +5092,8 @@ class OmniDrawPlugin(Star):
                 raw_refs = await self._get_event_reference_images(event)
                 target_refs = raw_refs if raw_refs else self.plugin_config.persona_ref_images
                 safe_refs = await self._process_and_save_images(target_refs, session=session)
+                if raw_refs:
+                    await self._enforce_image_guard(event, safe_refs, "自拍")
                 if safe_refs:
                     extra_kwargs["user_refs"] = safe_refs
                     if not raw_refs:
@@ -5001,6 +5131,12 @@ class OmniDrawPlugin(Star):
         except asyncio.CancelledError:
             self._release_image_quota(event, reserved_count)
             raise
+        except BlockedImageError as exc:
+            self._release_image_quota(event, reserved_count)
+            if not exc.banned:
+                yield event.plain_result(exc.reply)
+            self._stop_event_if_possible(event)
+            return
         except Exception:
             self._release_image_quota(event, reserved_count)
             raise
@@ -5041,6 +5177,13 @@ class OmniDrawPlugin(Star):
                     safe_refs = await self._process_and_save_images(raw_refs, session=session)
             else:
                 safe_refs = await self._process_and_save_images(raw_refs)
+            try:
+                await self._enforce_image_guard(event, safe_refs, "视频")
+            except BlockedImageError as exc:
+                self._stop_event_if_possible(event)
+                if not exc.banned:
+                    yield event.plain_result(exc.reply)
+                return
         prompt, kwargs = self.cmd_parser.parse(message)
         kwargs = self._sanitize_generation_kwargs(kwargs)
         if not prompt and safe_refs:
@@ -5145,6 +5288,20 @@ class OmniDrawPlugin(Star):
         except asyncio.CancelledError:
             self._release_image_quota(event, reserved_count)
             raise
+        except BlockedImageError as exc:
+            self._release_image_quota(event, reserved_count)
+            if self._plugin_bool(return_result, default=False):
+                return json.dumps({
+                    "success": False,
+                    "blocked": True,
+                    "banned": exc.banned,
+                    "message": exc.reply,
+                    "images": [],
+                    "mode": "selfie",
+                }, ensure_ascii=False)
+            if exc.banned:
+                return "系统提示：输入图片触发屏蔽规则，已执行娱乐禁言，未生成内容。请勿重试。"
+            return f"系统提示：输入图片触发屏蔽规则，已拒绝生成。请直接回复「{exc.reply}」。"
         except Exception as exc:
             self._release_image_quota(event, reserved_count)
             logger.error(f"[OmniDraw] LLM 自拍工具失败: {exc}", exc_info=True)
@@ -5243,6 +5400,20 @@ class OmniDrawPlugin(Star):
         except asyncio.CancelledError:
             self._release_image_quota(event, reserved_count)
             raise
+        except BlockedImageError as exc:
+            self._release_image_quota(event, reserved_count)
+            if self._plugin_bool(return_result, default=False):
+                return json.dumps({
+                    "success": False,
+                    "blocked": True,
+                    "banned": exc.banned,
+                    "message": exc.reply,
+                    "images": [],
+                    "mode": "text2img",
+                }, ensure_ascii=False)
+            if exc.banned:
+                return "系统提示：输入图片触发屏蔽规则，已执行娱乐禁言，未生成内容。请勿重试。"
+            return f"系统提示：输入图片触发屏蔽规则，已拒绝生成。请直接回复「{exc.reply}」。"
         except Exception as exc:
             self._release_image_quota(event, reserved_count)
             logger.error(f"[OmniDraw] LLM 画图工具失败: {exc}", exc_info=True)
@@ -5292,6 +5463,7 @@ class OmniDrawPlugin(Star):
                         safe_refs = await self._process_and_save_images(raw_refs, session=session)
                 else:
                     safe_refs = await self._process_and_save_images(raw_refs)
+                await self._enforce_image_guard(event, safe_refs, "视频")
             kwargs = self._parse_extra_params(extra_params)
             if aspect_ratio:
                 kwargs["aspect_ratio"] = aspect_ratio
@@ -5318,6 +5490,10 @@ class OmniDrawPlugin(Star):
             if not accepted:
                 return "系统提示：后台视频任务队列已满，请稍后再试。"
             return f"系统提示：已在后台独立提交了 {accepted} 个视频渲染任务。请告诉用户正在渲染中。"
+        except BlockedImageError as exc:
+            if exc.banned:
+                return "系统提示：输入图片触发屏蔽规则，已执行娱乐禁言，未提交视频任务。请勿重试。"
+            return f"系统提示：输入图片触发屏蔽规则，已拒绝提交视频任务。请直接回复「{exc.reply}」。"
         except Exception as exc:
             logger.error(f"[OmniDraw] LLM 视频工具失败: {exc}", exc_info=True)
             return f"系统提示：失败 ({self._safe_plugin_error_message(exc)})。"

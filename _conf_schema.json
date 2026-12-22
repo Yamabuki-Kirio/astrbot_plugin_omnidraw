@@ -492,5 +492,67 @@
     "type": "list",
     "default": [],
     "invisible": true
+  },
+  "enable_content_guard": {
+    "description": "启用本地 CPU 屏蔽图拦截（共享 pic_toolbox 图库）",
+    "type": "bool",
+    "default": true,
+    "hint": "对传入图、引用图、合并转发图、@头像、参考词条图和 /参考图 入库图进行纯本地 SHA-256 + dHash + DINOv2-small ONNX 检测（零 LLM 调用）。默认共享 pic_toolbox 的模型与参考图库。"
+  },
+  "guard_threshold": {
+    "description": "图片拦截默认相似度阈值",
+    "type": "float",
+    "default": 0.68,
+    "slider": {
+      "min": 0.3,
+      "max": 0.98,
+      "step": 0.01
+    },
+    "hint": "若分类在 pic_toolbox 中设置了单独阈值则优先使用分类阈值"
+  },
+  "guard_allow_margin": {
+    "description": "防误杀对照图领先差值",
+    "type": "float",
+    "default": 0.05,
+    "slider": {
+      "min": 0.0,
+      "max": 0.5,
+      "step": 0.01
+    },
+    "hint": "存在白名单对照图时，命中分类得分需至少领先对照图最高分该值"
+  },
+  "guard_ban_seconds": {
+    "description": "命中拦截默认禁言秒数",
+    "type": "int",
+    "default": 30,
+    "slider": {
+      "min": 0,
+      "max": 600,
+      "step": 5
+    },
+    "hint": "仅群聊且 Bot 权限足够时生效；设为 0 表示只发文案不禁言"
+  },
+  "guard_ban_probability": {
+    "description": "命中后禁言概率（与文案二选一）",
+    "type": "float",
+    "default": 0.5,
+    "slider": {
+      "min": 0.0,
+      "max": 1.0,
+      "step": 0.05
+    },
+    "hint": "0.5 表示 50% 只禁言不发文字、50% 只发「禁止xxx」；抽中禁言但无权限/失败时自动降级发送固定文案"
+  },
+  "guard_model_path": {
+    "description": "自定义 DINOv2 ONNX 模型路径",
+    "type": "string",
+    "default": "",
+    "hint": "留空自动读取共享目录下的 models/dinov2-small/model_int8.onnx 或 model.onnx"
+  },
+  "guard_shared_data_dir": {
+    "description": "共享黑名单数据根目录",
+    "type": "string",
+    "default": "",
+    "hint": "留空自动共享 plugin_data/pic_toolbox 下的模型、规则和参考图库"
   }
 }
